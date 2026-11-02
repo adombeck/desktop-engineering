@@ -1,0 +1,28 @@
+name: Test developer tools
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - bin/de-*
+      - bin/tests/**
+      - .github/workflows/test-developer-tools.yaml
+  pull_request:
+    paths:
+      - bin/de-*
+      - bin/tests/**
+      - .github/workflows/test-developer-tools.yaml
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check shell scripts
+        run: shellcheck bin/de-*
+      - name: Test developer tools
+        run: python3 -m unittest discover -s bin/tests -v
