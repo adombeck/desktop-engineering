@@ -7,11 +7,13 @@ on:
     paths:
       - bin/de-*
       - bin/tests/**
+      - lib/de-workflow.py
       - .github/workflows/test-developer-tools.yaml
   pull_request:
     paths:
       - bin/de-*
       - bin/tests/**
+      - lib/de-workflow.py
       - .github/workflows/test-developer-tools.yaml
 
 permissions:

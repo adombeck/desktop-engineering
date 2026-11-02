@@ -45,7 +45,7 @@ class DeveloperToolsTests(unittest.TestCase):
 
     def git(self, repo, *args):
         return subprocess.run(
-            ["git", "--no-pager", "-C", str(repo), *args],
+            ["git", "--no-pager", "-c", "commit.gpgsign=false", "-C", str(repo), *args],
             env={
                 **self.env,
                 "GIT_AUTHOR_NAME": "Test",

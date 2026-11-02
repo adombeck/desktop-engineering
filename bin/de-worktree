@@ -1,0 +1,640 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+usage() {
+    echo "Usage: $0 [-C <directory>] [--base <ref>] [--intellij] <branch-name>" >&2
+    echo "       $0 [-C <directory>] [--base <ref>] --cleanup [--force]" >&2
+    echo "       $0 --setup-submodule <submodule-path> <ref>" >&2
+    echo >&2
+    echo "Prints the worktree path; use: cd \"\$($0 <branch-name>)\"" >&2
+    echo "IntelliJ setup is opt-in; --no-intellij disables it explicitly." >&2
+    echo "  --setup-submodule: sets up a submodule that doesn't exist on the current" >&2
+    echo "    branch but does on <ref>. Run from the worktree before 'git reset --hard <ref>'." >&2
+}
+
+validate_submodule_path() {
+    case "/$1/" in
+        //|//*|*'/../'*|*'/./'*)
+            echo "error: expected a relative submodule name/path without dot segments" >&2
+            return 1
+            ;;
+    esac
+}
+
+submodule_paths() {
+    local record
+    while IFS= read -r -d '' record; do
+        printf '%s\n' "${record#*$'\n'}"
+    done < <(git config --null --file "$1" --get-regexp '^submodule\..*\.path$')
+}
+
+submodule_name() {
+    local record key
+    while IFS= read -r -d '' record; do
+        if [ "${record#*$'\n'}" = "$2" ]; then
+            key="${record%%$'\n'*}"
+            key="${key#submodule.}"
+            printf '%s\n' "${key%.path}"
+            return 0
+        fi
+    done < <(git config --null --file "$1" --get-regexp '^submodule\..*\.path$')
+    return 1
+}
+
+# _submod_linked_gitdir <main-submod-git> <worktree-submod-git> <checkout> <commit>
+#
+# Creates the linked worktree git dir and working-tree checkout for a submodule.
+# See setup_submodule for the rationale behind the manual construction.
+_submod_linked_gitdir() {
+    _MSG="$1"
+    _WTG="$2"
+    _CKO="$3"
+    _CMT="$4"
+
+    if [ "$_MSG" = "$_WTG" ]; then
+        echo "error: submodule setup requires a linked worktree" >&2
+        return 1
+    fi
+    if [ -e "$_CKO/.git" ] &&
+        [ -n "$(git -C "$_CKO" status --porcelain --ignore-submodules=none)" ]; then
+        echo "error: refusing to replace dirty submodule $_CKO" >&2
+        return 1
+    fi
+    mkdir -p "$_CKO"
+    # The source branch may not contain this submodule, so its core.worktree
+    # directory need not exist yet.
+    git --git-dir="$_MSG" --work-tree="$_CKO" cat-file -e "$_CMT^{commit}" 2>/dev/null ||
+        git --git-dir="$_MSG" --work-tree="$_CKO" fetch --quiet --no-recurse-submodules origin "$_CMT"
+    git --git-dir="$_MSG" --work-tree="$_CKO" worktree prune 2>/dev/null || true
+    rm -rf "$_WTG" "$_CKO"
+
+    # Manually construct a proper linked worktree git dir at the path git expects.
+    # IMPORTANT: the path must end with the full submodule name; git validates this
+    # in submodule.c and BUGs out if it doesn't match. Using "git worktree add" on
+    # the submodule itself puts the git dir under worktrees/<name>/ which fails that
+    # check, so we build the structure by hand instead.
+    mkdir -p "$_WTG"
+    printf '%s\n' "$_CMT"  > "$_WTG/HEAD"
+    printf '%s\n' "$_MSG"  > "$_WTG/commondir"
+    printf '%s\n' "$_CKO/.git" > "$_WTG/gitdir"
+
+    mkdir -p "$_CKO"
+    printf 'gitdir: %s\n' "$_WTG" > "$_CKO/.git"
+    git --git-dir="$_WTG" --work-tree="$_CKO" checkout -f HEAD -- .
+}
+
+# setup_submodule <mainrepo> <workspace-abs> <submod-path>
+#
+# Sets up a submodule as a proper linked worktree git dir. The submodule must
+# already be listed in the worktree's .gitmodules (i.e. exist on its HEAD).
+# Must be called from within the main repo.
+setup_submodule() {
+    _SS_MAINREPO="$1"
+    _SS_WORKSPACE="$2"
+    _SS_SUBMOD="$3"
+
+    _SS_NAME=$(submodule_name "$_SS_WORKSPACE/.gitmodules" "$_SS_SUBMOD")
+    validate_submodule_path "$_SS_SUBMOD"
+    validate_submodule_path "$_SS_NAME"
+    _SS_MSG="$(git -C "$_SS_MAINREPO" rev-parse --path-format=absolute --git-path "modules/$_SS_NAME")"
+    _SS_WTG="$(git -C "$_SS_WORKSPACE" rev-parse --path-format=absolute --git-path "modules/$_SS_NAME")"
+    _SS_CKO="$_SS_WORKSPACE/$_SS_SUBMOD"
+
+    # Reuse the main checkout's object store when one already exists.
+    if [ ! -d "$_SS_MSG" ]; then
+        # Native initialization handles relative URLs and submodules absent on
+        # the main checkout without changing the main checkout's files.
+        git -C "$_SS_WORKSPACE" submodule update --init --recursive -- "$_SS_SUBMOD"
+        return
+    fi
+
+    _SS_COMMIT=$(git -C "$_SS_WORKSPACE" ls-tree HEAD "$_SS_SUBMOD" | awk '{print $3}')
+
+    _submod_linked_gitdir "$_SS_MSG" "$_SS_WTG" "$_SS_CKO" "$_SS_COMMIT"
+}
+
+# setup_submodule_from_worktree <submod-path> <ref>
+#
+# Sets up a submodule that is present on <ref> but not on the current HEAD.
+# Must be called from within the linked worktree. Initialises the main module
+# git dir by cloning if necessary, then sets up the linked worktree git dir.
+# After this, 'git reset --hard <ref>' will succeed.
+setup_submodule_from_worktree() {
+    _SWFT_SUBMOD="$1"
+    _SWFT_REF="$2"
+    validate_submodule_path "$_SWFT_SUBMOD"
+
+    _SWFT_WORKSPACE="$(git rev-parse --show-toplevel)"
+    _SWFT_MAINREPO="$MAINREPO"
+    _SWFT_CKO="$_SWFT_WORKSPACE/$_SWFT_SUBMOD"
+
+    # Get the URL and commit from the target ref's .gitmodules and tree.
+    _SWFT_TF=$(mktemp)
+    if ! git --no-pager show "$_SWFT_REF:.gitmodules" > "$_SWFT_TF"; then
+        rm -f "$_SWFT_TF"
+        return 1
+    fi
+    _SWFT_NAME=$(submodule_name "$_SWFT_TF" "$_SWFT_SUBMOD")
+    _SWFT_URL=$(git config --file "$_SWFT_TF" "submodule.$_SWFT_NAME.url" 2>/dev/null || true)
+    rm -f "$_SWFT_TF"
+    validate_submodule_path "$_SWFT_NAME"
+    _SWFT_MSG="$(git -C "$_SWFT_MAINREPO" rev-parse --path-format=absolute --git-path "modules/$_SWFT_NAME")"
+    _SWFT_WTG="$(git rev-parse --path-format=absolute --git-path "modules/$_SWFT_NAME")"
+    if [ "$_SWFT_MSG" = "$_SWFT_WTG" ]; then
+        echo "error: submodule setup requires a linked worktree" >&2
+        return 1
+    fi
+
+    if [ -z "$_SWFT_URL" ]; then
+        echo "error: submodule '$_SWFT_SUBMOD' not found in $_SWFT_REF:.gitmodules" >&2
+        return 1
+    fi
+
+    _SWFT_COMMIT=$(git ls-tree "$_SWFT_REF" "$_SWFT_SUBMOD" | awk '{print $3}')
+    if [ -z "$_SWFT_COMMIT" ]; then
+        echo "error: submodule '$_SWFT_SUBMOD' not found in tree of $_SWFT_REF" >&2
+        return 1
+    fi
+
+    # If the main module git dir doesn't exist yet, clone it.
+    if [ ! -d "$_SWFT_MSG" ]; then
+        case "$_SWFT_URL" in
+            ./*|../*)
+                _SWFT_REMOTE=$(git config --get remote.origin.url)
+                _SWFT_URL=$(python3 - "$_SWFT_REMOTE" "$_SWFT_URL" <<'PY'
+import posixpath
+import re
+import sys
+from urllib.parse import urljoin
+
+remote, relative = sys.argv[1:]
+if "://" in remote:
+    print(urljoin(remote.rstrip("/") + "/", relative))
+elif re.match(r"[^/]+:", remote):
+    host, path = remote.split(":", 1)
+    print(host + ":" + posixpath.normpath(path + "/" + relative))
+else:
+    print(posixpath.normpath(remote + "/" + relative))
+PY
+)
+                ;;
+        esac
+        _SWFT_TMP=$(mktemp -d)
+        mkdir -p "$(dirname "$_SWFT_MSG")"
+        if ! git clone --quiet --no-checkout \
+            --separate-git-dir="$_SWFT_MSG" \
+            "$_SWFT_URL" "$_SWFT_TMP/checkout"; then
+            rm -rf "$_SWFT_TMP"
+            return 1
+        fi
+        rm -rf "$_SWFT_TMP"
+        git --git-dir="$_SWFT_MSG" config core.worktree "$_SWFT_MAINREPO/$_SWFT_SUBMOD"
+    fi
+
+    _submod_linked_gitdir "$_SWFT_MSG" "$_SWFT_WTG" "$_SWFT_CKO" "$_SWFT_COMMIT"
+}
+
+# _clear_intellij_cache <project-abs-path>
+#
+# Removes stale IntelliJ caches for a worktree path. This is necessary when a
+# worktree is deleted and recreated: IntelliJ keys caches by absolute path, so
+# it would otherwise reuse project state from the previous worktree.
+_clear_intellij_cache() {
+    _CIC_PROJECT="$1"
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        return 0
+    fi
+
+    _CIC_HASH=$(python3 -c "
+import sys
+h = 0
+for c in sys.argv[1]:
+    h = (31 * h + ord(c)) & 0xFFFFFFFF
+print(f'{h:08x}')
+" "$_CIC_PROJECT")
+
+    for _CIC_DIR in "$HOME"/.cache/JetBrains/IntelliJIdea*/projects/"$(basename "$_CIC_PROJECT").$_CIC_HASH"; do
+        [ -d "$_CIC_DIR" ] || continue
+        rm -rf "$_CIC_DIR"
+    done
+}
+
+# _reset_intellij_vcs_mapping <project-abs-path>
+#
+# A copied .idea/vcs.xml can retain a VCS root from its source worktree. Keep
+# only the current project root, which is the Git root for every worktree.
+_reset_intellij_vcs_mapping() {
+    _RIVM_PROJECT="$1"
+    _RIVM_IDEA="$_RIVM_PROJECT/.idea"
+
+    [ -d "$_RIVM_IDEA" ] || return 0
+
+    printf '%s\n' \
+        '<?xml version="1.0" encoding="UTF-8"?>' \
+        '<project version="4">' \
+        '  <component name="VcsDirectoryMappings">' \
+        '    <mapping directory="" vcs="Git" />' \
+        '  </component>' \
+        '</project>' > "$_RIVM_IDEA/vcs.xml"
+}
+
+# _seed_intellij_idea <source-abs-path> <dest-abs-path>
+#
+# Copies the .idea/ directory from source to dest, adapting the .iml filename
+# to match the new project name. Excludes workspace.xml (user session state).
+# Skips silently if the source has no .idea/ or the dest already has one.
+_seed_intellij_idea() {
+    _SII_SOURCE="$1"
+    _SII_DEST="$2"
+
+    _SII_SRC_IDEA="$_SII_SOURCE/.idea"
+    _SII_DST_IDEA="$_SII_DEST/.idea"
+
+    if [ ! -d "$_SII_SRC_IDEA" ]; then
+        return 0
+    fi
+
+    if [ -d "$_SII_DST_IDEA" ]; then
+        return 0
+    fi
+
+    echo "Seeding IntelliJ .idea/ directory..."
+    cp -r "$_SII_SRC_IDEA" "$_SII_DST_IDEA"
+
+    # Rebuild workspace.xml with only the GOROOT component; everything else is
+    # user session state (open files, breakpoints, run configs, …) and should
+    # start fresh per worktree. IntelliJ writes this component over multiple
+    # lines, so copy it through its closing tag rather than just its first line.
+    _SII_GOROOT=$(awk '
+        /<component[[:space:]][^>]*name="GOROOT"/ {
+            print
+            if ($0 ~ /\/>/) {
+                exit
+            }
+            copying = 1
+            next
+        }
+        copying {
+            print
+            if (/<\/component>/) {
+                exit
+            }
+        }
+    ' "$_SII_SRC_IDEA/workspace.xml" 2>/dev/null || true)
+    if [ -n "$_SII_GOROOT" ]; then
+        printf '<?xml version="1.0" encoding="UTF-8"?>\n<project version="4">\n  %s\n</project>\n' \
+            "$_SII_GOROOT" > "$_SII_DST_IDEA/workspace.xml"
+    else
+        rm -f "$_SII_DST_IDEA/workspace.xml"
+    fi
+
+    # Rename the .iml file and update the reference in modules.xml.
+    _SII_SRC_NAME=$(basename "$_SII_SOURCE")
+    _SII_DST_NAME=$(basename "$_SII_DEST")
+    _SII_SRC_IML="$_SII_DST_IDEA/${_SII_SRC_NAME}.iml"
+    _SII_DST_IML="$_SII_DST_IDEA/${_SII_DST_NAME}.iml"
+
+    if [ -f "$_SII_SRC_IML" ]; then
+        mv "$_SII_SRC_IML" "$_SII_DST_IML"
+        _SII_MODULES="$_SII_DST_IDEA/modules.xml"
+        if [ -f "$_SII_MODULES" ]; then
+            python3 - "$_SII_MODULES" "$_SII_SRC_NAME" "$_SII_DST_NAME" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+path.write_text(path.read_text().replace(sys.argv[2] + ".iml", sys.argv[3] + ".iml"))
+PY
+        fi
+    fi
+}
+
+create_worktree() {
+    branch="$1"
+    git check-ref-format --branch "$branch" >/dev/null
+    worktree_dirname=$(printf '%s' "$branch" | tr '/' '-')
+    workspace="$(dirname "$MAINREPO")/$(basename "$MAINREPO")-${worktree_dirname}"
+    existing_workspace=$(git worktree list --porcelain | awk -v ref="refs/heads/$branch" '
+        /^worktree / {path = substr($0, 10)}
+        /^branch / && substr($0, 8) == ref {print path}
+    ')
+    if [ -n "$existing_workspace" ]; then
+        workspace="$existing_workspace"
+    elif [ -e "$workspace" ]; then
+        echo "error: $workspace exists but is not the worktree for $branch" >&2
+        return 1
+    fi
+
+    (
+        set -euo pipefail
+
+        if [ ! -d "$workspace" ]; then
+            if git show-ref --verify --quiet "refs/heads/$branch"; then
+                git worktree add \
+                    "$workspace" \
+                    "$branch"
+            elif [ -n "$BASE_REF" ]; then
+                git worktree add -b "$branch" "$workspace" "$BASE_REF"
+            else
+                mapfile -t remote_branches < <(git for-each-ref \
+                    --format='%(refname:short)' "refs/remotes/*/$branch")
+                if [ "${#remote_branches[@]}" -gt 1 ]; then
+                    echo "error: multiple remote branches match $branch; select one with --base" >&2
+                    exit 1
+                elif [ "${#remote_branches[@]}" -eq 1 ]; then
+                    git worktree add \
+                        --track \
+                        -b "$branch" \
+                        "$workspace" \
+                        "${remote_branches[0]}"
+                else
+                    git worktree add \
+                        -b "$branch" \
+                        "$workspace"
+                fi
+            fi
+
+            WORKSPACE_ABS="$(cd "$workspace" && pwd)"
+
+            # Set up each submodule declared in the new worktree.
+            if [ -f "$WORKSPACE_ABS/.gitmodules" ]; then
+                while IFS= read -r SUBMOD; do
+                    setup_submodule "$MAINREPO" "$WORKSPACE_ABS" "$SUBMOD"
+                done < <(submodule_paths "$WORKSPACE_ABS/.gitmodules")
+            fi
+
+            if [ "$INTELLIJ" -eq 1 ]; then
+                _seed_intellij_idea "$MAINREPO" "$WORKSPACE_ABS"
+            fi
+        fi
+
+        WORKSPACE_ABS="$(cd "$workspace" && pwd)"
+        if [ "$INTELLIJ" -eq 1 ]; then
+            _clear_intellij_cache "$WORKSPACE_ABS"
+            _reset_intellij_vcs_mapping "$WORKSPACE_ABS"
+        fi
+    )
+    # Do not put the subshell in an &&/|| list: doing so disables errexit
+    # inside it, allowing setup to continue after worktree creation fails.
+    _CW_STATUS=$?
+    if [ "$_CW_STATUS" -ne 0 ]; then
+        return "$_CW_STATUS"
+    fi
+
+    cd "$workspace" || return 1
+}
+
+cleanup_worktrees() {
+    force=0
+    if [ "${1:-}" = "--force" ]; then
+        force=1
+    elif [ -n "${1:-}" ]; then
+        usage
+        return 1
+    fi
+
+    # Determine the ref to compare against for "merged into main".
+    main_ref="$BASE_REF"
+    if [ -z "$main_ref" ]; then
+        main_ref="$(git symbolic-ref --quiet refs/remotes/origin/HEAD || true)"
+    fi
+    if [ -z "$main_ref" ] && command -v gh >/dev/null 2>&1; then
+        main_ref="$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name' 2>/dev/null || true)"
+    fi
+    desired_ref="$main_ref"
+    main_ref=""
+    for candidate in "$desired_ref" main master; do
+        [ -n "$candidate" ] || continue
+        if git show-ref --verify --quiet "refs/heads/$candidate" \
+            || git rev-parse --verify --quiet "$candidate^{commit}" >/dev/null; then
+            main_ref="$candidate"
+            break
+        fi
+    done
+
+    if [ -z "$main_ref" ]; then
+        echo "Could not find the default branch; select it with --base." >&2
+        return 1
+    fi
+    main_branch="$(git rev-parse --symbolic-full-name "$main_ref")"
+    case "$main_branch" in
+        refs/heads/*) main_branch="${main_branch#refs/heads/}" ;;
+        refs/remotes/*)
+            main_branch="${main_branch#refs/remotes/}"
+            main_branch="${main_branch#*/}"
+            ;;
+    esac
+
+    main_path=$(git rev-parse --show-toplevel)
+
+    # Collect worktrees whose branch has been merged into main.
+    # merged_squash holds "1" for branches detected as merged via gh but which
+    # are NOT ancestors of main (likely squash merges), "0" otherwise.
+    merged_paths=""
+    merged_branches=""
+    merged_squash=""
+    cur_path=""
+    cur_branch=""
+
+    # is_merged <branch>
+    #
+    # Returns 0 if the branch is considered merged into main, 1 otherwise.
+    # Sets the global LAST_MERGE_SQUASH to 1 when the branch is merged according
+    # to gh but is NOT a git ancestor of main (i.e. likely squash-merged), 0
+    # otherwise. gh failures (missing binary, no network, repo not on GitHub)
+    # never abort cleanup: detection falls back to the git ancestor check only.
+    is_merged() {
+        branch="$1"
+        LAST_MERGE_SQUASH=0
+
+        if git merge-base --is-ancestor "refs/heads/$branch" "$main_ref" 2>/dev/null; then
+            return 0
+        fi
+
+        gh_merged=1
+        if command -v gh >/dev/null 2>&1; then
+            merged_heads=$(gh pr list --head "$branch" --state merged \
+                --json headRefOid --jq '.[].headRefOid' 2>/dev/null || true)
+            branch_head="$(git rev-parse "refs/heads/$branch")"
+            if printf '%s\n' "$merged_heads" | grep -Fxq -- "$branch_head"; then
+                gh_merged=0
+            fi
+        fi
+
+        if [ "$gh_merged" -eq 0 ]; then
+            LAST_MERGE_SQUASH=1
+            return 0
+        fi
+
+        return 1
+    }
+
+    parse_worktree() {
+        # $1 = path, $2 = branch (may be empty)
+        path="$1"
+        branch="$2"
+
+        [ -z "$path" ] && return 0
+        # Never remove the main worktree.
+        [ "$path" = "$MAINREPO" ] && return 0
+        [ "$path" = "$main_path" ] && return 0
+        # Skip detached or unknown branches.
+        [ -z "$branch" ] && return 0
+        # Skip the main branch itself.
+        [ "$branch" = "$main_branch" ] && return 0
+
+        # Skip worktrees with uncommitted changes; warn so they aren't silently
+        # ignored.
+        local status
+        if ! status="$(git -C "$path" status --porcelain --ignore-submodules=none)" ||
+            [ -n "$status" ]; then
+            echo "Skipping $path ($branch): uncommitted changes." >&2
+            return 0
+        fi
+
+        if is_merged "$branch"; then
+            merged_paths="$merged_paths$path
+"
+            merged_branches="$merged_branches$branch
+"
+            merged_squash="$merged_squash$LAST_MERGE_SQUASH
+"
+        fi
+    }
+
+    while IFS= read -r line; do
+        case "$line" in
+            "worktree "*)
+                cur_path="${line#worktree }"
+                cur_branch=""
+                ;;
+            "branch refs/heads/"*)
+                cur_branch="${line#branch refs/heads/}"
+                ;;
+            "")
+                parse_worktree "$cur_path" "$cur_branch"
+                cur_path=""
+                cur_branch=""
+                ;;
+        esac
+    done <<EOF
+$(git worktree list --porcelain)
+
+EOF
+
+    if [ -z "$merged_paths" ]; then
+        echo "No worktrees merged into $main_ref to clean up."
+        return 0
+    fi
+
+    echo "The following worktrees have been merged into $main_ref and will be removed."
+    echo "Their local branches will also be force-deleted (git branch -D)."
+    echo
+    echo "Entries marked [squash-merged] are not ancestors of $main_ref, so any"
+    echo "commits unique to those branches will be lost when the branch is deleted."
+    echo
+    # Print branch / path pairs, annotating squash merges.
+    i=1
+    echo "$merged_paths" | while IFS= read -r p; do
+        [ -z "$p" ] && continue
+        b=$(echo "$merged_branches" | sed -n "${i}p")
+        s=$(echo "$merged_squash" | sed -n "${i}p")
+        if [ "$s" = "1" ]; then
+            echo "  $b -> $p  [squash-merged: not an ancestor of $main_ref]"
+        else
+            echo "  $b -> $p"
+        fi
+        i=$((i + 1))
+    done
+    echo
+
+    if [ "$force" -ne 1 ]; then
+        printf "Remove these worktrees, their directories, and branches? [y/N] "
+        read -r answer
+        case "$answer" in
+            [yY] | [yY][eE][sS]) ;;
+            *)
+                echo "Aborted."
+                return 1
+                ;;
+        esac
+    fi
+
+    i=1
+    echo "$merged_paths" | while IFS= read -r p; do
+        [ -z "$p" ] && continue
+        b=$(echo "$merged_branches" | sed -n "${i}p")
+        i=$((i + 1))
+        echo "Removing $p"
+        if [ "$force" -eq 1 ]; then
+            git worktree remove --force "$p"
+        else
+            git worktree remove "$p"
+        fi
+        if [ -n "$b" ]; then
+            echo "Deleting branch $b"
+            git --no-pager branch -D "$b"
+        fi
+    done
+
+    git worktree prune
+}
+
+INTELLIJ=0
+BASE_REF=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -C|--base)
+            if [ "$#" -lt 2 ]; then
+                usage
+                exit 1
+            fi
+            if [ "$1" = -C ]; then
+                cd -- "$2"
+            else
+                BASE_REF="$2"
+            fi
+            shift 2
+            ;;
+        --intellij) INTELLIJ=1; shift ;;
+        --no-intellij) INTELLIJ=0; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) break ;;
+    esac
+done
+if [ "$#" -lt 1 ]; then usage; exit 1; fi
+MAINREPO="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
+if [ -n "$BASE_REF" ]; then
+    git rev-parse --verify "$BASE_REF^{commit}" >/dev/null
+fi
+
+case "$1" in
+    --cleanup)
+        shift
+        cleanup_worktrees "$@"
+        ;;
+    --setup-submodule)
+        if [ "$#" -ne 3 ]; then
+            usage
+            exit 1
+        fi
+        setup_submodule_from_worktree "$2" "$3"
+        ;;
+    -h | --help)
+        usage
+        ;;
+    -*)
+        usage
+        exit 1
+        ;;
+    *)
+        if [ "$#" -ne 1 ]; then
+            usage
+            exit 1
+        fi
+        create_worktree "$1" >&2
+        pwd
+        ;;
+esac
