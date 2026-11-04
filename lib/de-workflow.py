@@ -188,15 +188,7 @@ def review_comment(args):
     default_branch = (pr["base"].get("repo") or {}).get("default_branch")
     if head_repo != expected or branch == default_branch:
         branch = f"pr-{number}-{branch}"
-    git(
-        root,
-        "fetch",
-        "--no-recurse-submodules",
-        "--no-tags",
-        source,
-        f"refs/pull/{number}/head",
-    )
-    base = git(root, "rev-parse", "FETCH_HEAD")
+    base = ensure_commit(root, source, pr["head"].get("sha"))
     path = worktree(root, branch, base=base, intellij=args.intellij)
     reviewer = (comment.get("user") or {}).get("login", "a reviewer")
     location = ""

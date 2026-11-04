@@ -194,6 +194,8 @@ class WorkflowLauncherTests(DeveloperToolsTests):
             """import os, sys
 args = sys.argv[1:]
 if "fetch" in args:
+    if os.environ.get("REJECT_FETCH"):
+        sys.exit("unnecessary fetch for a locally available commit")
     if os.environ.get("REJECT_RECURSIVE_FETCH") and "--no-recurse-submodules" not in args:
         sys.exit("recursive fetch reached a stale submodule checkout")
     index = args.index("fetch") + 1
@@ -306,7 +308,11 @@ with open(os.environ["GUAKE_CALLS"], "a") as log:
             "line": 8,
         }
         pr = {
-            "head": {"ref": "fix", "repo": {"full_name": "contributor/adsys"}},
+            "head": {
+                "ref": "fix",
+                "sha": self.sha,
+                "repo": {"full_name": "contributor/adsys"},
+            },
             "base": {"repo": {"default_branch": "trunk"}},
         }
         cases = (
@@ -336,6 +342,45 @@ with open(os.environ["GUAKE_CALLS"], "a") as log:
                 self.assertEqual(path.name, "adsys-pr-12-fix")
                 self.assertEqual(self.git(path, "rev-parse", "HEAD"), self.sha)
                 self.assertIn(body, call["args"][-1])
+
+    def test_review_uses_exact_head_and_only_fetches_missing_commit(self):
+        (self.upstream / "later").write_text("newer than the PR metadata")
+        self.git(self.upstream, "add", "later")
+        self.git(self.upstream, "commit", "--quiet", "-m", "Later commit")
+        self.git(self.upstream, "update-ref", "refs/pull/12/head", "HEAD")
+        self.responses.write_text(
+            json.dumps(
+                {
+                    "repos/ubuntu/adsys/pulls/12": {
+                        "head": {
+                            "ref": "fix",
+                            "sha": self.sha,
+                            "repo": {"full_name": "ubuntu/adsys"},
+                        },
+                        "base": {"repo": {"default_branch": "trunk"}},
+                    },
+                    "repos/ubuntu/adsys/pulls/comments/123": {
+                        "body": "Fix this",
+                        "pull_request_url": "https://api.github.com/repos/ubuntu/adsys/pulls/12",
+                    },
+                }
+            )
+        )
+        for already_local in (False, True):
+            with self.subTest(already_local=already_local):
+                if already_local:
+                    self.env["REJECT_FETCH"] = "1"
+                result = self.run_tool(
+                    "de-address-review-comment",
+                    "https://github.com/ubuntu/adsys/pull/12#discussion_r123",
+                    "--repo-dir",
+                    self.repo,
+                    "--print-prompt",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                path = self.root / "adsys-fix"
+                self.assertEqual(self.git(path, "rev-parse", "HEAD"), self.sha)
+                self.assertFalse((path / "later").exists())
 
     def test_ci_push_without_pr_uses_exact_run_commit_not_current_branch_head(self):
         self.git(self.repo, "config", "fetch.recurseSubmodules", "true")
