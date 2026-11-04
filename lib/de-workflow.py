@@ -250,7 +250,7 @@ def guake_call(method, *args):
             "/org/guake3/RemoteControl",
             "--method",
             f"org.guake3.RemoteControl.{method}",
-            *[json.dumps(arg) for arg in args],
+            *[json.dumps(arg, ensure_ascii=False) for arg in args],
         ],
         None,
     )

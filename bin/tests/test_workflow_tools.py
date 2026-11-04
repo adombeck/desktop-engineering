@@ -448,6 +448,45 @@ with open(os.environ["GUAKE_CALLS"], "a") as log:
         )
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
+    def test_guake_review_prompt_preserves_non_bmp_unicode_without_surrogate_escapes(
+        self,
+    ):
+        body = (
+            'Please fix \U0001f600 and \U0001f680: "quotes", $variables.\nSecond line.'
+        )
+        self.responses.write_text(
+            json.dumps(
+                {
+                    "repos/ubuntu/adsys/pulls/12": {
+                        "head": {
+                            "ref": "fix",
+                            "sha": self.sha,
+                            "repo": {"full_name": "ubuntu/adsys"},
+                        },
+                        "base": {"repo": {"default_branch": "trunk"}},
+                    },
+                    "repos/ubuntu/adsys/pulls/12/reviews/789": {
+                        "body": body,
+                        "user": {"login": "reviewer"},
+                    },
+                }
+            )
+        )
+        result = self.run_tool(
+            "de-address-review-comment",
+            "https://github.com/ubuntu/adsys/pull/12#pullrequestreview-789",
+            "--repo-dir",
+            self.repo,
+            "--terminal",
+            "guake",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        execute, _ = map(json.loads, self.guake_calls.read_text().splitlines())
+        # GVariant does not combine JSON's UTF-16 surrogate pairs.
+        self.assertIn("\U0001f600".encode("utf-8"), execute[-1].encode("utf-8"))
+        self.assertIn("\U0001f680".encode("utf-8"), execute[-1].encode("utf-8"))
+        self.assertIn(body, json.loads(execute[-1]))
+
     def test_ci_job_from_another_run_is_rejected(self):
         self.responses.write_text(
             json.dumps(
