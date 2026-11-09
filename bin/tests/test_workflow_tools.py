@@ -36,6 +36,46 @@ class WorktreeTests(DeveloperToolsTests):
         self.assertNotEqual(collision.returncode, 0)
         self.assertIn("exists but is not the worktree", collision.stderr)
 
+    def test_explicit_remote_base_does_not_redirect_pushes_to_the_base(self):
+        self.git(self.repo, "branch", "-M", "main")
+        base = self.git(self.repo, "rev-parse", "HEAD")
+        remote = self.root / "remote.git"
+        self.git(self.repo, "clone", "--bare", str(self.repo), str(remote))
+        self.git(self.repo, "remote", "add", "origin", str(remote))
+        self.git(self.repo, "fetch", "origin")
+        self.git(self.repo, "config", "branch.autoSetupMerge", "true")
+        self.git(self.repo, "config", "push.default", "upstream")
+        self.git(self.repo, "config", "core.hooksPath", "/dev/null")
+
+        path = self.create("feature", "--base", "origin/main")
+        self.assertEqual(self.git(path, "rev-parse", "HEAD"), base)
+        self.assertEqual(
+            self.git(path, "for-each-ref", "--format=%(upstream)", "refs/heads/feature"),
+            "",
+        )
+        (path / "change").write_text("feature change\n")
+        self.git(path, "add", "change")
+        self.git(path, "commit", "--quiet", "-m", "Feature change")
+        head = self.git(path, "rev-parse", "HEAD")
+        self.git(path, "push", "-u", "origin", "feature")
+        self.assertEqual(
+            self.git(self.repo, "--git-dir", str(remote), "rev-parse", "refs/heads/main"),
+            base,
+        )
+        self.assertEqual(
+            self.git(self.repo, "--git-dir", str(remote), "rev-parse", "refs/heads/feature"),
+            head,
+        )
+
+    def test_matching_remote_feature_branch_keeps_its_upstream(self):
+        self.git(self.repo, "remote", "add", "origin", str(self.repo))
+        self.git(self.repo, "update-ref", "refs/remotes/origin/feature", "HEAD")
+        path = self.create("feature")
+        self.assertEqual(
+            self.git(path, "rev-parse", "--abbrev-ref", "@{upstream}"),
+            "origin/feature",
+        )
+
     def test_intellij_setup_is_opt_in_and_drops_workspace_state(self):
         idea = self.repo / ".idea"
         idea.mkdir()

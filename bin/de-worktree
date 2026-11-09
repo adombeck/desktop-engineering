@@ -336,7 +336,8 @@ create_worktree() {
                     "$workspace" \
                     "$branch"
             elif [ -n "$BASE_REF" ]; then
-                git worktree add -b "$branch" "$workspace" "$BASE_REF"
+                # The base is a starting point, not the new branch's upstream.
+                git worktree add --no-track -b "$branch" "$workspace" "$BASE_REF"
             else
                 mapfile -t remote_branches < <(git for-each-ref \
                     --format='%(refname:short)' "refs/remotes/*/$branch")
