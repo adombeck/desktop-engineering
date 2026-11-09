@@ -217,16 +217,24 @@ def debug_job(args):
         source = f"https://github.com/{head_repo}.git"
     sha = ensure_commit(root, source, run.get("head_sha"))
     branch = f"debug-ci-job-{run_id}-{job_id}"
-    path = worktree(root, branch, base=sha, intellij=args.intellij)
     pr_number = explicit_pr
     if not pr_number and run.get("pull_requests"):
         pr_number = run["pull_requests"][0].get("number")
+    if pr_number:
+        pr = api(root, f"repos/{expected}/pulls/{pr_number}")
+        branch = pr["head"]["ref"]
+        head_repo = (pr["head"].get("repo") or {}).get("full_name")
+        default_branch = (pr["base"].get("repo") or {}).get("default_branch")
+        if head_repo != expected or branch == default_branch:
+            branch = f"pr-{pr_number}-{branch}"
+    path = worktree(root, branch, base=sha, intellij=args.intellij)
     context = f"{expected}, event {run.get('event')}, branch {run.get('head_branch')}"
     if pr_number:
         context += f", PR {expected}#{pr_number}"
     prompt = (
         f"Debug the failed GitHub Actions job at {args.url} for {context}. "
-        f"The worktree was created from the run's head commit {sha}. "
+        f"The workflow ran at commit {sha}. "
+        "The worktree may contain newer commits or local changes; preserve existing work. "
         f"Inspect the failed job logs with `gh run view {run_id} --job "
         f"{job_id} --log-failed --repo {expected}`, identify the exact "
         "root cause from the available evidence, implement the fix, and run "

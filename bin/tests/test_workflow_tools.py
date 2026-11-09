@@ -455,6 +455,83 @@ with open(os.environ["GUAKE_CALLS"], "a") as log:
         self.assertIn("--log-failed --repo ubuntu/adsys", result.stdout)
         self.assertFalse(self.agent_calls.exists())
 
+    def test_ci_pull_request_reuses_its_worktree_without_resetting_local_work(self):
+        branch = "authctl-goldens-pflag-1.1.0"
+        path = self.root / "existing-pr-checkout"
+        self.git(self.repo, "fetch", str(self.upstream), self.sha)
+        self.git(self.repo, "worktree", "add", "-b", branch, str(path), self.sha)
+        (path / "local").write_text("newer local commit\n")
+        self.git(path, "add", "local")
+        self.git(path, "commit", "--quiet", "-m", "Local work after CI")
+        head = self.git(path, "rev-parse", "HEAD")
+        (path / "fix").write_text("uncommitted work\n")
+        self.env["REJECT_FETCH"] = "1"
+        for explicit_pr in (False, True):
+            with self.subTest(explicit_pr=explicit_pr):
+                self.responses.write_text(json.dumps({
+                    "repos/ubuntu/adsys/actions/runs/42": {
+                        "head_sha": self.sha,
+                        "head_branch": branch,
+                        "event": "pull_request",
+                        "pull_requests": [] if explicit_pr else [{"number": 12}],
+                    },
+                    "repos/ubuntu/adsys/actions/jobs/99": {"run_id": 42},
+                    "repos/ubuntu/adsys/pulls/12": {
+                        "head": {
+                            "ref": branch,
+                            "repo": {"full_name": "ubuntu/adsys"},
+                        },
+                        "base": {"repo": {"default_branch": "trunk"}},
+                    },
+                }))
+                url = "https://github.com/ubuntu/adsys/actions/runs/42/job/99"
+                result = self.run_tool(
+                    "de-debug-ci-job", url + ("?pr=12" if explicit_pr else ""),
+                    "--repo-dir", self.repo,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                call = json.loads(self.agent_calls.read_text())
+                self.assertEqual(call["cwd"], str(path))
+                self.assertEqual(self.git(path, "rev-parse", "HEAD"), head)
+                self.assertEqual((path / "fix").read_text(), "uncommitted work\n")
+                self.assertIn(self.sha, call["args"][-1])
+                self.assertNotIn("was created from", call["args"][-1])
+                self.assertFalse((self.root / "adsys-debug-ci-job-42-99").exists())
+
+    def test_ci_pull_request_creates_branch_at_run_commit_and_isolates_fork_names(self):
+        for head_repo, branch, expected_branch in (
+            ("ubuntu/adsys", "feature", "feature"),
+            ("contributor/adsys", "feature", "pr-12-feature"),
+            ("ubuntu/adsys", "trunk", "pr-12-trunk"),
+        ):
+            with self.subTest(head_repo=head_repo, branch=branch):
+                self.responses.write_text(json.dumps({
+                    "repos/ubuntu/adsys/actions/runs/42": {
+                        "head_sha": self.sha,
+                        "head_branch": branch,
+                        "head_repository": {"full_name": head_repo},
+                        "event": "pull_request",
+                        "pull_requests": [{"number": 12}],
+                    },
+                    "repos/ubuntu/adsys/actions/jobs/99": {"run_id": 42},
+                    "repos/ubuntu/adsys/pulls/12": {
+                        "head": {
+                            "ref": branch,
+                            "repo": {"full_name": head_repo},
+                        },
+                        "base": {"repo": {"default_branch": "trunk"}},
+                    },
+                }))
+                result = self.run_tool(
+                    "de-debug-ci-job",
+                    "https://github.com/ubuntu/adsys/actions/runs/42/job/99",
+                    "--repo-dir", self.repo, "--print-prompt",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                path = self.root / f"adsys-{expected_branch}"
+                self.assertTrue(path.is_dir(), result.stderr)
+                self.assertEqual(self.git(path, "rev-parse", "HEAD"), self.sha)
+
     def test_guake_is_opt_in_and_preserves_editable_prompt_and_explicit_agent_args(
         self,
     ):

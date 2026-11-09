@@ -110,7 +110,7 @@ The Python 3 launchers share repository discovery and worktree handling:
 | --- | --- | --- |
 | `de-fix-issue` | GitHub issue or Jira issue URL | Issue key/number and title slug |
 | `de-address-review-comment` | PR comment, thread comment, or review URL | PR head, fetched from the base repository; fork branches use a `pr-<number>-` prefix |
-| `de-debug-ci-job` | GitHub Actions job URL | Dedicated `debug-ci-job-<run>-<job>` branch based on the run's exact head commit |
+| `de-debug-ci-job` | GitHub Actions job URL | PR branch worktree when associated with a PR (fork/default branches get a `pr-<number>-` prefix); otherwise a dedicated `debug-ci-job-<run>-<job>` branch. New branches start at the run's exact head commit |
 
 Use them from the target checkout, or pass `--repo-dir <directory>`.
 GitHub URLs must match a checkout remote or its GitHub fork parent; a mismatch
