@@ -218,8 +218,14 @@ def debug_job(args):
     sha = ensure_commit(root, source, run.get("head_sha"))
     branch = f"debug-ci-job-{run_id}-{job_id}"
     pr_number = explicit_pr
-    if not pr_number and run.get("pull_requests"):
-        pr_number = run["pull_requests"][0].get("number")
+    if not pr_number:
+        # Associated PRs can target a fork, where numbers refer to different PRs.
+        for associated_pr in run.get("pull_requests") or []:
+            number = associated_pr.get("number")
+            url = f"https://api.github.com/repos/{expected}/pulls/{number}"
+            if associated_pr.get("url", "").casefold() == url.casefold():
+                pr_number = number
+                break
     if pr_number:
         pr = api(root, f"repos/{expected}/pulls/{pr_number}")
         branch = pr["head"]["ref"]

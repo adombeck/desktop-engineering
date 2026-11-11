@@ -473,7 +473,10 @@ with open(os.environ["GUAKE_CALLS"], "a") as log:
                         "head_sha": self.sha,
                         "head_branch": branch,
                         "event": "pull_request",
-                        "pull_requests": [] if explicit_pr else [{"number": 12}],
+                        "pull_requests": [] if explicit_pr else [{
+                            "number": 12,
+                            "url": "https://api.github.com/repos/ubuntu/adsys/pulls/12",
+                        }],
                     },
                     "repos/ubuntu/adsys/actions/jobs/99": {"run_id": 42},
                     "repos/ubuntu/adsys/pulls/12": {
@@ -511,7 +514,10 @@ with open(os.environ["GUAKE_CALLS"], "a") as log:
                         "head_branch": branch,
                         "head_repository": {"full_name": head_repo},
                         "event": "pull_request",
-                        "pull_requests": [{"number": 12}],
+                        "pull_requests": [{
+                            "number": 12,
+                            "url": "https://api.github.com/repos/ubuntu/adsys/pulls/12",
+                        }],
                     },
                     "repos/ubuntu/adsys/actions/jobs/99": {"run_id": 42},
                     "repos/ubuntu/adsys/pulls/12": {
@@ -531,6 +537,56 @@ with open(os.environ["GUAKE_CALLS"], "a") as log:
                 path = self.root / f"adsys-{expected_branch}"
                 self.assertTrue(path.is_dir(), result.stderr)
                 self.assertEqual(self.git(path, "rev-parse", "HEAD"), self.sha)
+
+    def test_ci_job_ignores_pr_associations_from_other_repositories(self):
+        foreign_pr = {
+            "number": 31,
+            "url": "https://api.github.com/repos/contributor/adsys/pulls/31",
+        }
+        for event, associated_prs, expected_branch in (
+            ("schedule", [foreign_pr], "debug-ci-job-42-99"),
+            (
+                "pull_request",
+                [
+                    foreign_pr,
+                    {
+                        "number": 12,
+                        "url": "https://api.github.com/repos/ubuntu/adsys/pulls/12",
+                    },
+                ],
+                "feature",
+            ),
+        ):
+            with self.subTest(event=event):
+                self.responses.write_text(json.dumps({
+                    "repos/ubuntu/adsys/actions/runs/42": {
+                        "head_sha": self.sha,
+                        "head_branch": "trunk" if event == "schedule" else "feature",
+                        "event": event,
+                        "pull_requests": associated_prs,
+                    },
+                    "repos/ubuntu/adsys/actions/jobs/99": {"run_id": 42},
+                    "repos/ubuntu/adsys/pulls/12": {
+                        "head": {
+                            "ref": "feature",
+                            "repo": {"full_name": "ubuntu/adsys"},
+                        },
+                        "base": {"repo": {"default_branch": "trunk"}},
+                    },
+                }))
+                result = self.run_tool(
+                    "de-debug-ci-job",
+                    "https://github.com/ubuntu/adsys/actions/runs/42/job/99",
+                    "--repo-dir", self.repo, "--print-prompt",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                path = self.root / f"adsys-{expected_branch}"
+                self.assertEqual(self.git(path, "rev-parse", "HEAD"), self.sha)
+                self.assertNotIn("PR ubuntu/adsys#31", result.stdout)
+                if event == "schedule":
+                    self.assertNotIn(", PR ", result.stdout)
+                else:
+                    self.assertIn("PR ubuntu/adsys#12", result.stdout)
 
     def test_guake_is_opt_in_and_preserves_editable_prompt_and_explicit_agent_args(
         self,
