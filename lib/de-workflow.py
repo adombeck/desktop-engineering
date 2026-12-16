@@ -197,7 +197,11 @@ def review_comment(args):
         location = f"\nFile: {comment['path']}, line: {line}"
     reply = " (a reply in an existing thread)" if comment.get("in_reply_to_id") else ""
     prompt = (
-        f"Address review feedback from {reviewer} on {args.url}{reply}."
+        f"Evaluate review feedback from {reviewer} on {args.url}{reply}."
+        "\nBefore making changes, check each point against the current PR diff and "
+        "surrounding code. Only act on feedback that is technically valid, makes "
+        "sense in context, and is within the scope of the PR. Explain why you "
+        "skip any feedback that does not meet these criteria."
         f"{location}\nComment: {comment.get('body') or ''}"
     )
     return path, prompt
